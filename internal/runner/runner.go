@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,16 +45,34 @@ type IterationObserver interface {
 	OnIterationComplete(ctx context.Context, iteration evaluator.IterationPlan, results []evaluator.EvalResult)
 }
 
+// cleanupSessionsEnabled reports whether session cleanup was requested, by the
+// flag or by the eval config. Whether it actually runs also depends on the
+// workspace being deleted and the agent supporting it; that decision lives in
+// the evaluator so every caller of it applies the same precedence.
+func cleanupSessionsEnabled(opts EvaluateOptions, evalCfg *config.EvalConfig) bool {
+	// The flag wins when it was set, in either direction; an unset flag falls
+	// back to the eval config. OR-ing them would make an explicit `false`
+	// unable to turn off `cleanup_sessions: true`.
+	if opts.CleanupSessionsSet {
+		return opts.CleanupSessions
+	}
+	return evalCfg != nil && evalCfg.Environment.CleanupSessions
+}
+
 // EvaluateOptions controls evaluation behavior.
 type EvaluateOptions struct {
-	DeleteWorkspace   bool
-	OutputDir         string
-	WorkspaceDir      string
-	Iteration         int
-	Formats           []string
-	Observer          evaluator.ProgressObserver
-	TaskObserver      evaluator.TaskObserver
-	IterationObserver IterationObserver
+	DeleteWorkspace bool
+	// CleanupSessions is the flag value; CleanupSessionsSet records whether the
+	// flag was given at all, so an explicit false can override the config.
+	CleanupSessions    bool
+	CleanupSessionsSet bool
+	OutputDir          string
+	WorkspaceDir       string
+	Iteration          int
+	Formats            []string
+	Observer           evaluator.ProgressObserver
+	TaskObserver       evaluator.TaskObserver
+	IterationObserver  IterationObserver
 }
 
 // ExecutionPlan contains the immutable invocation metadata and expanded tasks.
@@ -150,11 +169,6 @@ func (r *Runner) BuildExecutionPlan(cases []*config.CaseConfig, opts EvaluateOpt
 		runCount = 1
 		startIteration = nextIterationNumber(workspaceDir)
 	}
-	configurations := []string{evaluator.ConfigurationWithSkill}
-	if r.evalCfg.Benchmark.Enabled {
-		configurations = append(configurations, evaluator.ConfigurationWithoutSkill)
-	}
-
 	return ExecutionPlan{
 		SkillDir:     skillDir,
 		SkillName:    skillName,
@@ -165,9 +179,19 @@ func (r *Runner) BuildExecutionPlan(cases []*config.CaseConfig, opts EvaluateOpt
 			cases,
 			startIteration,
 			runCount,
-			configurations,
+			PlanConfigurations(r.evalCfg),
 		),
 	}
+}
+
+// PlanConfigurations lists the configurations each case runs under. A
+// benchmark adds the run without the evaluated skill.
+func PlanConfigurations(evalCfg *config.EvalConfig) []string {
+	configurations := []string{evaluator.ConfigurationWithSkill}
+	if evalCfg.Benchmark.Enabled {
+		configurations = append(configurations, evaluator.ConfigurationWithoutSkill)
+	}
+	return configurations
 }
 
 // Evaluate runs all cases through evaluator and agent, returns results.
@@ -225,6 +249,7 @@ func (r *Runner) EvaluatePlan(ctx context.Context, plan ExecutionPlan, ag agent.
 			WorkspaceDir:    opts.WorkspaceDir,
 			Concurrency:     r.evalCfg.Cases.Parallelism,
 			DeleteWorkspace: opts.DeleteWorkspace,
+			CleanupSessions: cleanupSessionsEnabled(opts, r.evalCfg),
 			WithBaseline:    r.evalCfg.Benchmark.Enabled,
 			Observer:        opts.Observer,
 			TaskObserver:    opts.TaskObserver,
@@ -248,7 +273,11 @@ func (r *Runner) EvaluatePlan(ctx context.Context, plan ExecutionPlan, ag agent.
 		}
 	}
 	if runCount > 1 {
-		printIterationStabilitySummary(allResults)
+		summaries := buildIterationStabilitySummaries(allResults)
+		printIterationStabilitySummary(summaries)
+		if err := writeStabilityArtifact(plan.WorkspaceDir, plan.ReportName, runCount, summaries); err != nil {
+			logging.WarnContextf(ctx, "Runner: failed to write stability.json: %v", err)
+		}
 	}
 	return allResults, nil
 }
@@ -337,8 +366,7 @@ type stabilityCaseSummary struct {
 	counts map[string]int
 }
 
-func printIterationStabilitySummary(results []evaluator.EvalResult) {
-	summaries := buildIterationStabilitySummaries(results)
+func printIterationStabilitySummary(summaries []stabilityCaseSummary) {
 	if len(summaries) == 0 {
 		return
 	}
@@ -348,6 +376,30 @@ func printIterationStabilitySummary(results []evaluator.EvalResult) {
 	for _, summary := range summaries {
 		ui.Status("", "  "+formatIterationStabilitySummary(summary))
 	}
+}
+
+// writeStabilityArtifact persists the per-case k/n counts next to the
+// iteration directories, so a later compare run can read them from disk
+// instead of re-deriving them from a terminal summary.
+func writeStabilityArtifact(rootDir, skillName string, iterations int, summaries []stabilityCaseSummary) error {
+	cases := make([]report.StabilityCase, 0, len(summaries))
+	for _, summary := range summaries {
+		statusCounts := make(map[string]int, len(summary.counts))
+		maps.Copy(statusCounts, summary.counts)
+		cases = append(cases, report.StabilityCase{
+			CaseID:       summary.caseID,
+			Passes:       summary.counts[string(judge.StatusPass)],
+			Trials:       summary.trials,
+			StatusCounts: statusCounts,
+		})
+	}
+
+	return report.WriteStability(rootDir, &report.StabilitySummary{
+		SchemaVersion: report.StabilitySchemaVersion,
+		SkillName:     skillName,
+		Iterations:    iterations,
+		Cases:         cases,
+	})
 }
 
 func buildIterationStabilitySummaries(results []evaluator.EvalResult) []stabilityCaseSummary {
@@ -571,6 +623,8 @@ func writeFormattedReports(ctx context.Context, iterDir string, formats []string
 			if err := reporter.Write(ctx, input); err != nil {
 				return fmt.Errorf("write html report: %w", err)
 			}
+		default:
+			return fmt.Errorf("unsupported report format %q (supported: json, junit, html)", format)
 		}
 	}
 	return nil
@@ -587,7 +641,7 @@ func (r *Runner) writeCaseArtifacts(ws *report.IterationWorkspace, res *evaluato
 			return err
 		}
 	}
-	if len(res.JudgeResults) > 0 {
+	if len(res.JudgeResults) > 0 || res.Execution != nil || res.Metrics != nil {
 		strategy := res.AggregationStrategy
 		if strategy == "" {
 			strategy = judge.DefaultOutcomeAggregator().Strategy()
@@ -596,7 +650,14 @@ func (r *Runner) writeCaseArtifacts(ws *report.IterationWorkspace, res *evaluato
 			Version:      1,
 			Gates:        res.ExpectResult,
 			JudgeResults: res.JudgeResults,
-			Aggregation:  report.GroupAggregation{Strategy: strategy, Status: res.Status},
+			Execution:    res.Execution,
+			Metrics:      res.Metrics,
+			Aggregation: report.GroupAggregation{
+				Strategy:   strategy,
+				Status:     res.Status,
+				Completion: res.GroupCompletion,
+				Cause:      res.GroupCause,
+			},
 		}
 		if err := ws.WriteEvaluation(res.CaseID, cfgName, grouped); err != nil {
 			return err
@@ -788,6 +849,8 @@ func evalResultToCaseResult(res *evaluator.EvalResult) report.CaseResult {
 		Grading:         res.Grading,
 		Gates:           res.ExpectResult,
 		JudgeResults:    res.JudgeResults,
+		Execution:       res.Execution,
+		Metrics:         res.Metrics,
 		JudgeSkills:     res.JudgeSkills,
 		Configuration:   res.Configuration,
 		Prompt:          res.Prompt,

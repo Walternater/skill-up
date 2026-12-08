@@ -31,11 +31,13 @@ skill-up run [path] [flags]
 | `--iteration`          | `0` (auto)                    | Repeat selected cases for stability/flakiness sampling. `0` auto-appends one run after the latest `iteration-N/` without summarizing history; positive `N` runs N samples and writes `iteration-1/` … `iteration-N/`; when `N > 1`, the terminal summary covers only samples from the current command |
 | `--engine`             | From config                   | Override engine name                                                                                                                                       |
 | `--provider`           | From config                   | Override `engine.model.provider`. When set, the complete `--model` value is preserved as an opaque model ID.                                               |
-| `--model`              | From config                   | Override model. Without `--provider`, the legacy `provider/name` form is split when the prefix is configured; otherwise the complete value is preserved.   |
+| `--model`              | From config                   | Override model. Without `--provider`, the legacy `provider/name` form is split when the prefix is configured; otherwise the complete value is preserved. `qwen_code` keeps the complete value: the prefix only selects provider-scoped credentials, and the adapter rejoins the split reference itself, for `-m`, `OPENAI_MODEL` and the reported applied model, because Qwen Code resolves models by full id. A model replaced wholesale by a provider env such as `ZCODE_MODEL` is forwarded as written. |
 | `--parallelism`        | From config                   | Override `cases.parallelism`. Allowed range: 1–256                                                                                                          |
 | `--baseline`           | From config                   | Override `benchmark.enabled` to `true` for this run                                                                                                         |
 | `--api-key`            | —                             | Pass an API key (higher precedence than env vars)                                                                                                          |
-| `--no-delete`          | `false`                       | Preserve workspaces or containers created by skill-up after evaluation for debugging.                                                                      |
+| `--dry-run`            | `false`                       | Validate the config and the selected cases, then print the cases and the planned case executions (cases × configurations × iterations) without starting an agent. One execution can take several agent turns; retries, agent judges and user simulators add model calls that are not counted |
+| `--no-delete`          | `false`                       | Keep workspaces, containers and temporary run directories for debugging. With `agent_home: temporary`, retained homes can contain credentials. |
+| `--cleanup-sessions`   | `false`                       | Also delete the agent's session directory for the workspace after evaluation. `claude_code` and `qodercli` implement it today: they remove `~/.claude/projects/<workspace-key>/` and `~/.qoder/projects/<workspace-key>/` (or `~/.qoder-cn/projects/<workspace-key>/` for the CN edition), sessions and memory included. Off by default because it deletes history that today survives an evaluation; an explicit `--cleanup-sessions=false` overrides `environment.cleanup_sessions: true`, and `--no-delete` takes precedence over both. |
 | `--event-log`          | —                             | Write an ordered v1 JSONL evaluation event stream to a local file. The parent directory must already exist                                                  |
 | `--event-attribute`    | —                             | Attach a namespaced `key=value` string attribute to every event (repeatable; requires `--event-log`)                                                        |
 | `-v, --verbose`        | `0`                           | Increase log verbosity. Default `info`; `-v` / `--verbose` / `--verbose=true` → `debug`; `-vv` / `--verbose=2` → `trace`; `--verbose=false` disables extra detail |
@@ -152,6 +154,11 @@ Unlike `run` (which validates only the selected cases), `validate` always
 checks the **whole** suite — the eval config and every referenced case file —
 ignoring any case-name filters.
 
+It also loads every mocked MCP fixture declared by the eval or its cases and
+applies the same fixture checks as `run`. Missing files, invalid YAML and invalid
+tool definitions fail validation before any server starts. Real-server credentials
+and connectivity are not checked.
+
 ```bash
 skill-up validate [path to eval.yaml]
 ```
@@ -174,6 +181,66 @@ The validator checks that:
 - `eval.yaml` and every referenced case file exist and parse correctly
 - All required fields are present
 - Field values are within the allowed range
+
+### Skill content check (`--skill`)
+
+```bash
+skill-up validate --skill <path to skill directory> [--uncited] [--strict]
+```
+
+Lints the content integrity of a single skill as authored on disk. It is a
+source-level check: it does not see what a run actually installs after
+`skills.include`/`skills.exclude` filtering, and it does not run automatically
+before evaluations. Findings print one warning per item:
+
+- SKILL.md opens with a closed YAML frontmatter block (`---` fences)
+- the frontmatter declares non-empty `name` and `description` fields
+- every `references/`, `assets/`, `scripts/` path cited in the markdown body
+  exists on disk. The body is parsed as CommonMark: prose citations, local
+  link/image destinations, and inline code spans that cite a path are checked,
+  while code blocks, remote URLs, and raw HTML are ignored as documentation
+  examples or external resources. Citations may be written with or without a
+  leading `./`, and equivalent spellings of one path
+  (`references/./guide.md`, or `references/my%20guide.md` as a link
+  destination) are normalized before comparison. File names keep all their
+  characters: a link destination is resolved as CommonMark renders it
+  (`<references/my guide.md>`, `assets/diagram\(1\).png`), and a local link
+  is checked by its destination, not its link text; an inline code span is
+  read literally (`assets/icon@2x.png`, or `references/my guide.md` when that
+  file exists), less a trailing `#anchor`; prose citations may use letters of
+  any script (`references/指南.md`). A space ends a path in prose, so cite a
+  file name with spaces through a link destination or an inline code span.
+  An inline code span that does not name an existing file is read as a
+  command line, and only its first word, the script, is checked
+  (`scripts/build.sh --output assets/out.png` checks `scripts/build.sh`
+  alone). Arguments and further commands in the span are not citations, since
+  they often name files the command creates; cite a file a command reads in
+  its own code span or link
+
+Pass `--uncited` to also report files under those directories that are not
+reachable from the body. Truncating the tail of a SKILL.md silently orphans
+the attachments its lost sections cited, and this report surfaces them.
+Reachability is transitive: a file a cited markdown document links to, or one
+a cited script mentions by a root-anchored or `./`-relative path, counts as
+cited even when SKILL.md never names it directly. Dotfiles (`.DS_Store`,
+`.gitkeep`, dot directories) are local metadata and stay silent; a directory
+cited as a link destination (e.g. `[docs](references/)`) covers everything
+beneath it. The report is opt-in because reachability is a heuristic: a file
+a script loads through a computed path (`$(dirname "$0")/lib.sh`, a Python
+import), or one SKILL.md names only as a command argument, is reported even
+though the skill works.
+
+A directory passed via `--skill` that has no SKILL.md is itself a finding.
+Pass `--strict` to promote warnings to failures (exit 1), including the
+`--uncited` report when both flags are set; without it the command exits 0
+and only prints warnings. `--skill` cannot be combined with a positional
+eval.yaml path, and `--uncited` and `--strict` apply only to `--skill`.
+
+On success:
+
+```text
+✓ skill content check passed (./skills/my-skill)
+```
 
 ---
 
@@ -402,7 +469,7 @@ skill-up init [flags]
 | `--print`  | `false`                                            | Print to stdout instead of writing to disk                                                   |
 | `--force`  | `false`                                            | Overwrite an existing target                                                                 |
 
-> Note: for `init`, `--config` names the *source* to read. For every other subcommand (`run`, `validate`, …) it is the *load-path override* sitting at the top of the discovery chain.
+> Specify `--config` at most once. For `init`, it names the copy source only. For other subcommands it selects an explicit layer trusted for variable expansion. See the [credential boundary](./user-config#credential-boundary). A relative `XDG_CONFIG_HOME` does not change the default write target.
 
 ### Examples
 
@@ -476,6 +543,10 @@ After a run, the output directory looks like:
 ```
 
 The `outputs/workspace/` subtree appears only when `collect_artifacts` is configured; see [Writing evals → Collecting workspace artifacts](writing-evals.md#collecting-workspace-artifacts-collect_artifacts).
+
+A run with `--iteration N` where `N > 1` also writes a `stability.json` in the
+workspace root next to the `iteration-N/` directories. It records the per-case
+PASS counts across that command's samples; compare does not consume it yet.
 
 ### result.json configuration identity
 

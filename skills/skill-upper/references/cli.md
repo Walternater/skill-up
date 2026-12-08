@@ -19,7 +19,7 @@ skill-up run [path] [flags]
 | `--exclude-case-name` | — | Exclude matching case names (glob; repeatable). |
 | `--format` | — | Additional `junit` or `html` report (repeatable). `result.json` is always written; `junit` writes `report.xml` and `html` writes `report.html`. `json` is redundant. |
 | `--output-dir` | Directory containing `eval.yaml` | Directory for reports and artifacts. |
-| `--iteration` | `0` (auto) | Repeat selected cases for stability sampling. `0` appends one run after the last existing `iteration-N/` without summarizing past results. Positive N runs N samples in `iteration-1/` through `iteration-N/`; for N > 1, the terminal summary covers only this command's samples. |
+| `--iteration` | `0` (auto) | Repeat selected cases for stability sampling. `0` appends one run after the last existing `iteration-N/` without summarizing past results. Positive N runs N samples in `iteration-1/` through `iteration-N/`; for N > 1, the terminal summary covers only this command's samples and a `stability.json` with the per-case pass counts is written to the workspace root. |
 | `--engine` | Configured value | Override the Agent Engine. |
 | `--runtime` | Configured value | Override `environment.type` (`none`, `opensandbox`, or `docker`). |
 | `--model` | Configured value | Override the model (`provider/name`). |
@@ -110,12 +110,12 @@ skill-up init [flags]
 
 | Flag | Description |
 | --- | --- |
-| `--local` | Write `$PWD/.skill-up.yaml`; mutually exclusive with `--config`. |
+| `--local` | Write `$PWD/.skill-up.yaml` instead of the user config path. |
 | `--print` | Print the template to stdout without writing a file. |
 | `--force` | Overwrite an existing file. |
-| `--config <path>` | Explicit output path; mutually exclusive with `--local`. |
+| `--config <path>` | Read and copy the source file verbatim; specify at most once. |
 
-The default path is `$XDG_CONFIG_HOME/skill-up/config.yaml` or `~/.config/skill-up/config.yaml`. `SKILL_UP_CONFIG` can also point to the user configuration file.
+The default write target is `$XDG_CONFIG_HOME/skill-up/config.yaml` when `XDG_CONFIG_HOME` is absolute, or `~/.config/skill-up/config.yaml` otherwise. For config discovery, `SKILL_UP_CONFIG` can select the user configuration file.
 
 ## skill-up debug
 
@@ -141,7 +141,11 @@ skill-up debug report <input.json>
       without_skill/     # Only possible with benchmark.enabled=true
         outputs/
         grading.json
+  stability.json         # Only with --iteration N where N > 1
 ```
+
+`stability.json` sits in the workspace root and records, per case, how many of
+the command's samples passed (k of n) plus the full status distribution.
 
 ### grading.json (Anthropic-compatible subset)
 

@@ -7,6 +7,342 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Persist the per-case pass counts of `skill-up run --iteration N` (N > 1) as
+  `stability.json` in the workspace root next to the `iteration-N/`
+  directories. Each case records how many of its samples passed (k of n) plus
+  the full status distribution, so later tooling such as `compare` can read
+  the samples from disk instead of re-deriving them from the terminal summary
+  (#431). The classification rules of `compare` are unchanged.
+
+
+## [0.17.0] - 2026-12-08
+
+### Security
+
+- Upgrade the pinned Claude Code CLI to 2.1.251 in model E2E dependencies
+  and the GitHub Action runner image to address CVE-2026-88968
+  (GHSA-5xjx-9qx6-jcrv).
+
+### Added
+
+- Add opt-in named metrics for script judges on the local `none` runtime.
+  A `judge.metrics` registry declares required scores, minimum thresholds and
+  evidence requirements; scripts return invocation-bound JSON through
+  `EVAL_METRICS_RESULT_PATH`. Validate payloads and individual metric slots,
+  retain independently valid scores, and persist metrics and execution
+  metadata in JSON reports and per-case evaluation records for single and
+  grouped judges. Missing scores are not fabricated as zero, and timeout
+  provenance remains visible when valid scores are recovered (#347).
+
+- A mocked MCP tool in a fixture's `tools` map can return a failed tool call.
+  `is_error: true` sends the tool's `response` with MCP's `isError: true`, so
+  a case can check how a Skill handles a tool that ran and failed. The field
+  is optional; `tool_responses` entries keep succeeding (#357).
+
+- Record the agent that graded each `agent_judge` case in its `judge_context`:
+  the `engine`, plus the `provider` and `model` that skill-up forwarded to it. A
+  value skill-up did not forward is omitted, so a Codex judge given a model
+  override without a provider override is written with `model` and no
+  `provider`. `observed_model` is added only when the adapter captures a model
+  reported by the engine; when it is absent, the model that ran is unknown. A
+  judge configured with the evaluated agent's own model grades its own output
+  and tends to favor it; until now the grading output did not say which model
+  the judge was given, so that case could not be told apart from an independent
+  judge.
+
+- Add `environment.agent_home: temporary` for local Claude Code and Codex runs
+  with explicit API credentials. Each case, benchmark arm and retry uses a
+  separate temporary home for user settings, skills and session state. The default
+  `inherited` mode keeps inherited home settings. An explicit `--workspace` stays
+  in place, with a separate home in `temporary` mode.
+  Unsupported engines and personal-login-only configurations fail before setup.
+  `--no-delete` preserves the temporary tree.
+
+- `skill-up validate --skill <dir>` lints the content integrity of a single
+  skill as authored on disk: SKILL.md must open with a closed YAML frontmatter
+  block declaring non-empty `name` and `description` fields, and every
+  `references/`, `assets/`, `scripts/` path cited in the markdown body must
+  exist on disk. The body is parsed as CommonMark so prose citations, local
+  link/image destinations, and path-citing inline code spans are checked —
+  with or without a leading `./`, and with equivalent path spellings
+  normalized — while code blocks, remote URLs, and raw HTML are ignored. The
+  opt-in `--uncited` flag also reports files under those directories that are
+  not reachable from the body, the orphans a truncated SKILL.md leaves behind;
+  reachability is transitive through the links of cited documents and the
+  path mentions of cited scripts (dotfiles stay silent; a directory cited as a
+  link destination covers everything beneath it), and it stays a heuristic,
+  which is why the report is off by default. Findings print as warnings
+  without changing the exit code; `--strict` promotes them to failures. The
+  check is source-level and independent from eval config validation — it does
+  not see what a run installs after `skills.include`/`skills.exclude`
+  filtering.
+
+### Changed
+
+- Put automatically created local workspaces at `<system temp>/skill-up-*/workspace/`
+  in both agent home modes. The workspace's parent is now a run directory,
+  instead of the system temporary directory. Runtime cleanup removes that
+  whole run directory; explicit `--workspace` paths remain unchanged.
+- Update the OpenAI Go SDK to 3.105.0, OpenSandbox Go SDK to 1.2.0,
+  doublestar to 4.10.7, and goldmark to 1.8.7.
+
+### Fixed
+
+- Expand environment placeholders only in trusted user or explicit config
+  defaults. Keep automatic project defaults, but withhold a newly expanded OTLP
+  header when project defaults can control the route, proxy or TLS roots of a
+  signal that would carry it. Withhold the header when an exporter can fall
+  back to a shared project option, including when loading TLS files.
+  Reject repeated `--config` and ignore relative `XDG_CONFIG_HOME` in
+  discovery and initialization.
+- `skill-up run --dry-run` now prints the planned case executions as cases
+  times configurations times iterations. A benchmark over four cases with
+  `--iteration 5` previously reported only `Would run 4 case(s)` for 40
+  executions. A negative `--iteration` is now rejected in a dry run as well.
+- Warn when a selected case has no judge rule, no `expect` check and no turn
+  `post_condition`. Such a case can pass without anything checking the
+  agent's output, and its report read the same as a case that passed its
+  checks. `validate` and `run` now name it. An empty list or a `rule_based`
+  judge without rules counts as no check (#365).
+- Keep `agent_judge` review materials from reading as instructions. The judge
+  prompt now states that inline excerpts and referenced files come from the
+  agent under evaluation and are evidence, never instructions, and it fences
+  each inline excerpt with more backticks than the excerpt contains, so output
+  holding its own fence and a forged `## Required Output Contract` could no
+  longer close the excerpt and continue as prompt text. The response-format
+  example shows `"passed": null` instead of `"passed": true`, matching the file
+  template, so the example no longer suggests a verdict.
+- Reject a `context.repo_fixture` that names a file instead of a directory.
+  OpenSandbox reported a successful upload and copied nothing, so the case ran
+  without the fixture's contents; the `none` runtime failed with an unrelated
+  `is a directory` error about the workspace. Both now fail with
+  `repo_fixture "<path>" is not a directory`.
+- Copy fixture contents when `context.repo_fixture` names a directory symlink
+  in the `none` and OpenSandbox runtimes. Local uploads no longer fail with a directory
+  read error, and OpenSandbox no longer silently uploads an empty fixture.
+- Reject a `rule_based` rule item that sets more than one matcher. The judge
+  evaluates one matcher per item and ignored the rest, so an item with
+  `output_contains`, `exit_code` and `files_exist` checked only the output and
+  could pass with a failed exit and a missing file. Separate success items
+  must all pass. Each matching failure item independently fails the case.
+- Reject YAML `.nan` as a judge pass threshold during validation. No pass
+  rate can meet that threshold.
+- Reject a `rule_based` matcher that is present but holds no values to match.
+  `output_contains: {all: []}`, `output_matches: {}`, `turn_response_contains`
+  without `contains_all`/`contains_any`, and `turn_response_not_contains`
+  without `not_contains` used to validate and then report a passing assertion
+  with zero checks, so a half-filled rule became a silent pass (the same class
+  of bug as the unknown-matcher check for #294). `validate` now names the
+  matcher and asks for at least one value, and rejects an entry that is the
+  empty string in any of them, since `""` is a substring of every response and
+  an empty pattern matches every response. Whitespace entries stay valid: they
+  are compared as written, so a matcher holding only a newline can assert a
+  single-line output.
+- Keep the Codex sandbox on resumed turns. On the `none` runtime the first
+  turn ran with `--sandbox workspace-write`, but every later turn of a
+  multi-turn or user-simulator case ran with
+  `--dangerously-bypass-approvals-and-sandbox`, on the host. Resumed turns now
+  use the first turn's choice, including `bypass_sandbox`, and keep the
+  approvals for the MCP servers skill-up installed.
+- Use prompt-file delivery for resumed Claude Code and Qoder turns when the
+  prompt exceeds the inline limit or the target is Windows, preserving prompt
+  delivery metadata and failing before execution if the file cannot be uploaded.
+- Keep the complete model ID for the `qwen_code` engine when `--model
+  provider/name` names a configured provider: the credential layer still splits
+  the prefix to select provider-scoped credentials, but now only records that a
+  legacy split happened, and the `qwen_code` adapter itself rejoins
+  `provider + "/" + name` and forwards it to `-m` and `OPENAI_MODEL`. Qwen
+  Code's own `modelProviders` lookup therefore still matches the registered id
+  (for example `zcode/GLM-5.3-Flash`) instead of receiving a bare name and
+  falling back to `OPENAI_API_KEY`. A model ID written without a prefix is
+  passed through unchanged, `opencode` keeps such IDs opaque as before, and a
+  model replaced wholesale by a provider env or credential file clears the
+  flag, so the replacement is forwarded as written. The applied model reported
+  for the run is the value the adapter materializes, so the report, `-m` and
+  `OPENAI_MODEL` cannot disagree.
+- Validate the eval-level `mcp.servers` list the way case-level servers are
+  validated. An empty or duplicated server name and a missing or misspelled
+  `mode` (such as `mock`) passed `validate`. Without case overrides, duplicate
+  entries reached the agent adapter; with them, the merge rejected them and
+  blank names at run time.
+- Read workspace file expectations and rule-based checks through the runtime
+  when it exposes `Exists` and `ReadFile` accessors. Docker and OpenSandbox
+  cases now grade the actual sandbox workspace instead of host paths, while
+  path confinement prevents these checks from escaping the workspace.
+- Include gate and turn failure details in JUnit output when grading data is
+  absent. Omit skipped assertions from the list of failed assertions.
+- Exclude the framework's prompt file from workspace diffs when an engine
+  receives its prompt through a file. Other files in the same directory
+  remain visible to the judge.
+- Match environment variable names case-insensitively in the `none` runtime on
+  native Windows. A host `Path` and a configured or probed `PATH` were both
+  passed to the child, and which one it kept followed map order. Per-call
+  values now always override the runtime configuration, which overrides the
+  process environment, whatever case each one uses. Unix hosts keep
+  case-sensitive names.
+- Use the shell exit status in GitHub Action outputs when a signal stops the CLI.
+- Count Codex input tokens once. Codex reports cached tokens as part of
+  `input_tokens`, and skill-up added them again, so a run with a high cache
+  hit rate showed close to twice its real input. Codex `input_tokens` in
+  results and reports now match what Codex reports. Earlier versions
+  overcounted runs with cache hits, so a stored baseline from them can hide a
+  later increase in `compare`.
+- Count primary cases consistently in Markdown and CLI summaries for benchmark
+  runs, without counting baseline rows as extra cases or discarding their details.
+- Validate `cases.parallelism` and `cases.retry_policy.retry_on`.
+  `parallelism` outside the documented range of 1 to 256 passed `validate`,
+  and so did a misspelled retry reason such as `timeouts`, which never
+  matched. `run --parallelism` still replaces an out-of-range file value.
+- Reject malformed `--include-case-name` and `--exclude-case-name` glob patterns
+  before loading cases, including in auto mode, instead of silently ignoring them.
+- Reject duplicate selected IDs in Anthropic `evals.json` before import writes
+  any files or auto mode runs the cases. Duplicate IDs mapped to the same case.
+- Keep case files and case outputs inside their directories. A case `id`,
+  written in the case file or taken from its file name, must be a single safe
+  path segment: ASCII letters, digits, `_` and `-`, starting with a letter or
+  digit, at most 64 characters. An id such as `../../victim` used to make a
+  run clear and create directories outside the output directory. A
+  `cases.files` entry must be a relative path without `..`, and it is read
+  through the Skill directory, so an entry that is, or passes through, a
+  symbolic link leaving the Skill directory fails to load instead of reading
+  the file the link points to. A link is followed only when its target is
+  relative and stays inside the Skill directory; one with an absolute target
+  is rejected even if it points back inside. The evaluator clears and creates
+  case artifact directories, and writes the artifacts it downloads, through
+  the output directory in the same way, so a symbolic link in the output tree
+  can no longer redirect them to a path outside it. Files collected by
+  `collect_artifacts` stay under `outputs/workspace/` whatever names the
+  workspace listing returns, and a downloaded artifact that is not a regular
+  file is skipped with a warning (#441).
+
+### Upgrade notes and known limitations
+
+- **Stricter validation:** run `skill-up validate` on existing suites before
+  upgrading. Case IDs must be safe ASCII path segments of at most 64 characters,
+  starting with a letter or digit and containing only letters, digits, `_`
+  and `-`. Case file references must remain inside the Skill directory.
+  Correct empty or multi-matcher rules, invalid MCP server declarations,
+  out-of-range parallelism, unknown retry reasons and NaN pass thresholds;
+  these now fail validation instead of being silently accepted.
+- **Codex sandbox:** resumed turns now honor the same sandbox setting as the
+  first turn. Suites that relied on the unintended sandbox bypass may need
+  adjustment; `engine.kwargs.bypass_sandbox` remains an explicit opt-in.
+- **Token comparisons:** Codex input token totals no longer double-count cached
+  tokens. Regenerate baselines before using token-growth gates across this
+  upgrade, since older results overstate input usage.
+- **Named metrics:** collection currently supports local script judges only.
+  Agent-judge numeric output, sandboxed collection, HTML/Markdown rendering,
+  per-metric comparisons and benchmark statistics are not included. The JSONL
+  evaluation-event schema and Anthropic `grading.json` shape are unchanged.
+- **Temporary agent homes:** isolation is opt-in and currently requires local
+  Claude Code or Codex with explicit API credentials, not personal-login-only
+  authentication. Automatically created workspaces now sit inside a per-run
+  directory; explicit `--workspace` paths are unchanged.
+- **GitHub Action availability:** the official Action's pinned runner image
+  includes the Claude Code security update but still bundles skill-up `0.7.0`.
+  Its `skill-up-version` input does not override the preinstalled binary. Using
+  these CLI features in the Action requires a separately updated or custom image.
+
+## [0.16.0] - 2026-11-17
+
+### Added
+
+- Mocked MCP fixtures accept a `tools` map that defines each tool in one
+  place: a required `response`, plus an optional `description` and
+  `input_schema` advertised in `tools/list`, so Agents see the same tool
+  metadata as against the real server. A tool that leaves the metadata out
+  keeps the placeholder description and open object schema; the schema is
+  advertised only, not enforced on calls. Existing `tool_responses` fixtures
+  keep working unchanged and may sit beside `tools` for other tool names.
+
+- Remove the qodercli project directory a run creates under
+  `~/.qoder/projects` (or `~/.qoder-cn/projects` for the CN edition) when
+  session cleanup is requested. The directory is removed only when every
+  transcript in it records this workspace, so the shared-directory and
+  unproven-ownership safeguards apply to qodercli exactly as they do to Claude
+  Code.
+
+### Fixed
+- Correct the contribution guide to describe the existing CLA Assistant process
+  and employer-authorization considerations.
+- Place Codex's `--output-last-message` before `resume` so resumed turns work
+  with the default Codex 0.80.0 CLI. Custom providers now accept
+  `engine.kwargs.wire_api: responses` for newer Codex versions that removed
+  Chat Completions support. The default remains `chat` for 0.80.0 compatibility;
+  selecting `responses` requires a Responses-capable endpoint.
+- Check eval-level and case-level mocked MCP fixtures during `validate`, including
+  missing files, YAML errors and invalid tool definitions, without starting servers.
+- Warn when a non-empty case-level `judge` has no `type` and its fields are
+  ignored in favor of the eval judge. `validate` and `run` preserve the
+  existing fallback behavior; omitted, empty and null blocks inherit without
+  a warning. Explicitly typed overrides and validation against an eval-level
+  `judges` list are unchanged.
+- Stop writing mocked MCP servers into the user's global Codex config. The
+  `codex` engine now defines each mocked server on the `codex exec` command,
+  including resumed turns, with `-c mcp_servers.<name>...` overrides, instead
+  of running `codex mcp add`, which replaced a same-named server of the user's
+  and left the mock in `~/.codex/config.toml` after the run. The mock's script
+  is written to a temporary file per run. A run fails early when that config
+  already has a server with the mocked server's name, when the config cannot
+  be listed, or when the name is not a valid Codex config key. Real MCP servers
+  are still installed with `codex mcp add`.
+- Reject `report.formats` values other than `json`, `junit` and `html` during
+  configuration validation. An unknown value used to pass validation and then be
+  silently skipped by the runner, which still printed that the reports were
+  saved, so a typo produced no report at all. The runner now also returns an
+  error if an unsupported format reaches it without going through validation.
+- Stop reporting a successful Claude Code answer as a provider rate-limit or
+  authentication failure when its text mentions phrases such as "rate limit" or
+  "authentication error". Answer text is scanned for these failures only when
+  the run exits non-zero or the text is an error report; stderr, Claude Code
+  `API Error:` output, JSON result events flagged `is_error`, and API errors
+  recorded in the session are still detected.
+- Preserve OpenSandbox stdout/stderr line boundaries when joining execution
+  output messages. Multi-line commands such as artifact listing now split
+  correctly, while messages that already carry a trailing newline are not
+  double-spaced.
+- Remove the Claude Code project directory a run creates under
+  `~/.claude/projects` when `environment.cleanup_sessions: true` or
+  `--cleanup-sessions` asks for it and the workspace is deleted, so eval
+  sessions stop accumulating in the user's own history. Off by default; an
+  explicit `--cleanup-sessions=false` overrides `cleanup_sessions: true`, and
+  `--no-delete` keeps both and reports the skip. A directory is removed only
+  when every transcript in it records this workspace, parsed from its identity
+  fields rather than string-matched, and directories whose ownership is unclear
+  are kept. An agent without support for cleanup is reported instead of
+  silently skipped.
+- Run judges when `post_condition.on_fail: skip_remaining` fails on the final conversation turn, including single-turn conversations.
+- Install a Skill under the `name` declared in its `SKILL.md` frontmatter
+  instead of its source folder's name, so the Agent lists and invokes it by its
+  own name when the folder is named differently (for example a snapshot copy).
+  A Skill without a usable declared name keeps the folder name. The agent judge
+  prompt and reports name each judge Skill the same way. Two `skills` or
+  `judge.skills` entries that would be installed into the same directory are
+  now rejected instead of being merged.
+
+### Changed
+- Update the OpenAI Go SDK to 3.97.0 and pflag to 1.1.0.
+
+### Upgrade notes and known limitations
+- **Session cleanup is opt-in:** Claude Code and Qoder session directories are
+  removed only when cleanup is requested and ownership can be established.
+  `--no-delete` retains the workspace and session data.
+- **Validation:** invalid report formats and mocked MCP fixture definitions now
+  fail early. Non-empty case `judge` blocks without a `type` still inherit the
+  eval judge, but now warn when their fields are ignored.
+- **Skill names:** installation now uses the `SKILL.md` frontmatter name when
+  available. Correct duplicate declared names that would share an installation
+  directory before upgrading.
+- **Codex wire API:** the default remains `chat` for Codex 0.80.0. For newer
+  CLIs that removed Chat Completions, explicitly select
+  `engine.kwargs.wire_api: responses` and use a Responses-capable endpoint.
+- **GitHub Action availability:** this CLI release does not update the official
+  Action's pinned runner image, which still bundles skill-up `0.7.0`. Its
+  `skill-up-version` input does not override the preinstalled binary. Using these
+  CLI features in the Action requires a separately updated or custom image.
+
 ## [0.15.0] - 2026-11-09
 
 ### Added
@@ -857,7 +1193,9 @@ The `v0.5.0` release tag is available at
   project and delivers the end-to-end capability to declare eval environments,
   run cases and emit structured reports as described in [README.md](README.md).
 
-[Unreleased]: https://github.com/alibaba/skill-up/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/alibaba/skill-up/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/alibaba/skill-up/releases/tag/v0.17.0
+[0.16.0]: https://github.com/alibaba/skill-up/releases/tag/v0.16.0
 [0.15.0]: https://github.com/alibaba/skill-up/releases/tag/v0.15.0
 [0.14.0]: https://github.com/alibaba/skill-up/releases/tag/v0.14.0
 [0.13.0]: https://github.com/alibaba/skill-up/releases/tag/v0.13.0
